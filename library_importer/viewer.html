@@ -1,0 +1,373 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#142535;color:#e7f1f6;font:14px 'Segoe UI',sans-serif}
+body{display:grid;grid-template-rows:minmax(0,1fr) auto auto}
+canvas{width:100%;height:100%;min-width:0;min-height:0;display:block;outline:none;touch-action:none}
+#status{display:none}
+#error{color:#ffbca5;background:#332c32;white-space:pre-wrap;overflow:auto;max-height:25vh;padding:8px 10px;font-size:12px}
+#error:empty{display:none}
+#hint{padding:6px 10px;border-top:1px solid #284252;background:#192d3d;color:#b8c9d8;font-size:11px;line-height:1.45}
+</style>
+</head>
+<body>
+<canvas id="view" tabindex="0" aria-label="3D component preview"></canvas>
+<div id="hint">Drag: orbit · Wheel: zoom · Double click: fit · 1: top · 2: front · 3: isometric</div>
+<div id="error" role="alert"></div>
+<div id="status" hidden></div>
+<script id="scene-config" type="application/json">__SCENE_CONFIG__</script>
+<script>
+'use strict';
+const encoded = '__GLB_BASE64__';
+const canvas = document.getElementById('view');
+const status = document.getElementById('status');
+const errorBox = document.getElementById('error');
+
+try {
+    let config = {};
+    try { config = JSON.parse(document.getElementById('scene-config').textContent); }
+    catch (_) { /* An older host supplies a static GLB without scene metadata. */ }
+
+    const identity = () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+    function multiply(a, b) {
+        const result = Array(16).fill(0);
+        for (let column = 0; column < 4; column++)
+            for (let row = 0; row < 4; row++)
+                for (let k = 0; k < 4; k++)
+                    result[column*4+row] += a[k*4+row]*b[column*4+k];
+        return result;
+    }
+    function point(matrix, value) {
+        return [0,1,2].map(row => matrix[row]*value[0] +
+            matrix[4+row]*value[1] + matrix[8+row]*value[2] + matrix[12+row]);
+    }
+    function normalize(value) {
+        const length = Math.hypot(...value) || 1;
+        return value.map(x => x/length);
+    }
+    const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    const dot = (a,b) => a.reduce((sum,value,i) => sum+value*b[i], 0);
+
+    // Cofactors are the inverse transpose. Both imported node transforms and
+    // live, nonuniform scale edits need this instead of multiplying normals by M.
+    function normalMatrix(matrix) {
+        const a = matrix.slice(0,3), b = matrix.slice(4,7), c = matrix.slice(8,11);
+        const first = cross(b,c), second = cross(c,a), third = cross(a,b);
+        const determinant = dot(a,first);
+        if (!Number.isFinite(determinant) || determinant === 0)
+            throw Error('A model transform has a zero scale or is not finite.');
+        const result = [...first,...second,...third].map(value => value/determinant);
+        if (!result.every(Number.isFinite)) throw Error('A model normal transform is not finite.');
+        return result;
+    }
+    function transformNormal(matrix, value) {
+        return normalize([0,1,2].map(row => matrix[row]*value[0] +
+            matrix[3+row]*value[1] + matrix[6+row]*value[2]));
+    }
+    function nodeMatrix(node) {
+        if (node.matrix) return node.matrix;
+        const [x,y,z,w] = node.rotation || [0,0,0,1];
+        const [sx,sy,sz] = node.scale || [1,1,1];
+        const [tx,ty,tz] = node.translation || [0,0,0];
+        return [(1-2*y*y-2*z*z)*sx,(2*x*y+2*z*w)*sx,(2*x*z-2*y*w)*sx,0,
+            (2*x*y-2*z*w)*sy,(1-2*x*x-2*z*z)*sy,(2*y*z+2*x*w)*sy,0,
+            (2*x*z+2*y*w)*sz,(2*y*z-2*x*w)*sz,(1-2*x*x-2*y*y)*sz,0,
+            tx,ty,tz,1];
+    }
+    function emptyBounds() { return {min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]}; }
+    function include(bounds, value) {
+        for (let i=0; i<3; i++) {
+            bounds.min[i] = Math.min(bounds.min[i],value[i]);
+            bounds.max[i] = Math.max(bounds.max[i],value[i]);
+        }
+    }
+    function transformedBounds(bounds, matrix) {
+        const result = emptyBounds();
+        for (let bits=0; bits<8; bits++) {
+            const corner = [0,1,2].map(i => (bits & (1<<i)) ? bounds.max[i] : bounds.min[i]);
+            include(result,point(matrix,corner));
+        }
+        return result;
+    }
+    function unionBounds(items) {
+        const result = emptyBounds();
+        for (const item of items) {
+            include(result,item.min);
+            include(result,item.max);
+        }
+        return Number.isFinite(result.min[0]) ? result : null;
+    }
+
+    const raw = Uint8Array.from(atob(encoded),value => value.charCodeAt(0));
+    const header = new DataView(raw.buffer);
+    if (raw.length < 20 || header.getUint32(0,true)!==0x46546c67 || header.getUint32(4,true)!==2)
+        throw Error('Unsupported GLB file');
+    if (header.getUint32(8,true)!==raw.length) throw Error('Invalid GLB length');
+    let sceneData, binary;
+    for (let offset=12; offset<raw.length;) {
+        if (offset+8>raw.length) throw Error('Invalid GLB chunk');
+        const length = header.getUint32(offset,true), type = header.getUint32(offset+4,true);
+        if (offset+8+length>raw.length) throw Error('Truncated GLB chunk');
+        const chunk = raw.subarray(offset+8,offset+8+length);
+        if (type===0x4e4f534a) sceneData = JSON.parse(new TextDecoder().decode(chunk));
+        if (type===0x004e4942) binary = chunk;
+        offset += 8+length;
+    }
+    if (!sceneData || !binary) throw Error('Missing model geometry');
+    const binaryView = new DataView(binary.buffer,binary.byteOffset,binary.byteLength);
+    function accessor(index) {
+        const item = sceneData.accessors?.[index];
+        const view = sceneData.bufferViews?.[item?.bufferView];
+        const dimensions = {SCALAR:1,VEC2:2,VEC3:3,VEC4:4}[item?.type];
+        const size = {5121:1,5123:2,5125:4,5126:4}[item?.componentType];
+        if (!item || !view || !dimensions || !size || item.sparse || (view.buffer || 0)!==0)
+            throw Error('Unsupported model accessor');
+        const stride = view.byteStride || dimensions*size;
+        const start = (view.byteOffset || 0)+(item.byteOffset || 0);
+        const result = [];
+        for (let i=0; i<item.count; i++) for (let j=0; j<dimensions; j++) {
+            const position = start+i*stride+j*size;
+            result.push(item.componentType===5126 ? binaryView.getFloat32(position,true) :
+                item.componentType===5125 ? binaryView.getUint32(position,true) :
+                item.componentType===5123 ? binaryView.getUint16(position,true) : binaryView.getUint8(position));
+        }
+        return result;
+    }
+
+    const gl = canvas.getContext('webgl',{antialias:true,alpha:false});
+    if (!gl) throw Error('WebGL unavailable. Use KiCad preview.');
+    function shader(kind, source) {
+        const value = gl.createShader(kind);
+        gl.shaderSource(value,source);
+        gl.compileShader(value);
+        if (!gl.getShaderParameter(value,gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(value));
+        return value;
+    }
+    const program = gl.createProgram();
+    gl.attachShader(program,shader(gl.VERTEX_SHADER,`
+        attribute vec3 position;
+        attribute vec3 normal;
+        uniform mat4 viewProjection;
+        uniform mat4 model;
+        uniform mat3 normalTransform;
+        varying vec3 worldNormal;
+        void main() {
+            gl_Position = viewProjection * model * vec4(position,1.0);
+            worldNormal = normalTransform * normal;
+        }`));
+    gl.attachShader(program,shader(gl.FRAGMENT_SHADER,`
+        precision mediump float;
+        varying vec3 worldNormal;
+        uniform vec4 colour;
+        uniform float selected;
+        void main() {
+            vec3 n = normalize(worldNormal);
+            float light = 0.40 + 0.43*abs(dot(n,normalize(vec3(0.4,0.7,1.0))))
+                + 0.17*abs(dot(n,normalize(vec3(-0.8,0.3,0.2))));
+            vec3 shaded = colour.rgb * light;
+            gl_FragColor = vec4(mix(shaded,shaded*0.92+vec3(0.04,0.08,0.08),selected),1.0);
+        }`));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    const attributes = {
+        position:gl.getAttribLocation(program,'position'),normal:gl.getAttribLocation(program,'normal')
+    };
+    const uniforms = Object.fromEntries(['viewProjection','model','normalTransform','colour','selected']
+        .map(name => [name,gl.getUniformLocation(program,name)]));
+    const models = new Map();
+    const names = new Map();
+    for (const item of config.models || []) {
+        const key = String(item.index);
+        if (names.has(item.node_name)) throw Error('Duplicate model node name');
+        names.set(item.node_name,key);
+        models.set(key,{matrix:identity(),normal:normalMatrix(identity()),draws:[],found:false});
+    }
+    const draws = [];
+    let triangles = 0, selected = null;
+    function mesh(index, world, owner) {
+        const worldNormals = normalMatrix(world);
+        for (const primitive of sceneData.meshes[index].primitives) {
+            if ((primitive.mode ?? 4)!==4) continue;
+            const vertices = accessor(primitive.attributes.POSITION);
+            const normals = primitive.attributes.NORMAL===undefined ? null : accessor(primitive.attributes.NORMAL);
+            const indices = primitive.indices===undefined ? Array.from({length:vertices.length/3},(_,i)=>i) : accessor(primitive.indices);
+            const data = [], bounds = emptyBounds();
+            if (indices.length%3) throw Error('Invalid triangle indices');
+            for (let i=0; i<indices.length; i+=3) {
+                const ids = indices.slice(i,i+3);
+                if (ids.some(id => id*3+2>=vertices.length)) throw Error('Model index outside geometry');
+                const points = ids.map(id => point(world,vertices.slice(id*3,id*3+3)));
+                const face = normalize(cross(points[1].map((x,j)=>x-points[0][j]),points[2].map((x,j)=>x-points[0][j])));
+                ids.forEach((id,j) => {
+                    const value = points[j];
+                    if (!value.every(Number.isFinite)) throw Error('Non-finite model geometry');
+                    const normal = normals ? transformNormal(worldNormals,normals.slice(id*3,id*3+3)) : face;
+                    include(bounds,value);
+                    data.push(...value,...normal);
+                });
+            }
+            const buffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+            gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+            const material = sceneData.materials?.[primitive.material]?.pbrMetallicRoughness?.baseColorFactor || [.68,.74,.79,1];
+            const draw = {buffer,count:data.length/6,material,bounds,owner};
+            draws.push(draw);
+            if (owner!==null) models.get(owner).draws.push(draw);
+            triangles += indices.length/3;
+        }
+    }
+    function node(index, parent, owner=null) {
+        const value = sceneData.nodes[index];
+        const world = multiply(parent,nodeMatrix(value));
+        if (names.has(value.name)) {
+            owner = names.get(value.name);
+            models.get(owner).found = true;
+        }
+        if (value.mesh!==undefined) mesh(value.mesh,world,owner);
+        for (const child of value.children || []) node(child,world,owner);
+    }
+    const scene = sceneData.scenes?.[sceneData.scene || 0];
+    if (!scene) throw Error('Missing GLB scene');
+    for (const index of scene.nodes || []) node(index,identity());
+    if (!draws.length) throw Error('No renderable model geometry');
+    for (const [key,value] of models) {
+        if (!value.found || !value.draws.length) throw Error('Missing model geometry for slot '+key);
+    }
+    const staticBounds = unionBounds(draws.filter(draw=>draw.owner===null).map(draw=>draw.bounds));
+    const boundsFor = draw => draw.owner===null ? draw.bounds : transformedBounds(draw.bounds,models.get(draw.owner).matrix);
+    const sceneBounds = () => unionBounds(draws.map(boundsFor));
+    let center, radius, distance, theta=.8, phi=.75, drag=null;
+    function fit(resetAngles=false) {
+        const bounds = sceneBounds();
+        center = bounds.min.map((value,i)=>(value+bounds.max[i])/2);
+        radius = Math.max(Math.hypot(...bounds.max.map((value,i)=>value-bounds.min[i]))/2,.0001);
+        const aspect = Math.max(canvas.clientWidth,1)/Math.max(canvas.clientHeight,1);
+        distance = radius*3/Math.min(aspect,1);
+        if (resetAngles) { theta=.8; phi=.75; }
+    }
+    fit();
+
+    function render() {
+        const ratio = window.devicePixelRatio || 1;
+        const width = Math.max(1,Math.round(canvas.clientWidth*ratio));
+        const height = Math.max(1,Math.round(canvas.clientHeight*ratio));
+        if (canvas.width!==width || canvas.height!==height) { canvas.width=width; canvas.height=height; }
+        gl.viewport(0,0,width,height);
+        gl.enable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.clearColor(.078,.137,.19,1);
+        gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+        const eye = [center[0]+distance*Math.cos(phi)*Math.sin(theta),
+            center[1]+distance*Math.sin(phi),center[2]+distance*Math.cos(phi)*Math.cos(theta)];
+        const z = normalize(eye.map((value,i)=>value-center[i]));
+        const x = normalize(cross([0,1,0],z)), y = cross(z,x);
+        const view = [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+            -dot(x,eye),-dot(y,eye),-dot(z,eye),1];
+        const bounds = sceneBounds();
+        const extent = Math.max(...bounds.max.map((value,i)=>Math.abs(value-center[i])),
+            ...bounds.min.map((value,i)=>Math.abs(value-center[i])));
+        const near = radius*.005, far = Math.max(distance+radius*10,distance+extent*3);
+        const f = 1/Math.tan(.65/2), aspect = width/height;
+        const projection = [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)/(near-far),-1,
+            0,0,2*far*near/(near-far),0];
+        gl.uniformMatrix4fv(uniforms.viewProjection,false,new Float32Array(multiply(projection,view)));
+        for (const draw of draws) {
+            const model = draw.owner===null ? null : models.get(draw.owner);
+            gl.bindBuffer(gl.ARRAY_BUFFER,draw.buffer);
+            gl.enableVertexAttribArray(attributes.position);
+            gl.vertexAttribPointer(attributes.position,3,gl.FLOAT,false,24,0);
+            gl.enableVertexAttribArray(attributes.normal);
+            gl.vertexAttribPointer(attributes.normal,3,gl.FLOAT,false,24,12);
+            gl.uniformMatrix4fv(uniforms.model,false,new Float32Array(model ? model.matrix : identity()));
+            gl.uniformMatrix3fv(uniforms.normalTransform,false,new Float32Array(model ? model.normal : [1,0,0,0,1,0,0,0,1]));
+            gl.uniform4fv(uniforms.colour,draw.material);
+            gl.uniform1f(uniforms.selected,draw.owner!==null && draw.owner===selected ? 1 : 0);
+            gl.drawArrays(gl.TRIANGLES,0,draw.count);
+        }
+    }
+    function inspect() {
+        return {
+            bounds:sceneBounds(),staticBounds,triangles,draws:draws.length,
+            camera:{center:[...center],radius,distance,theta,phi},selected,
+            models:Object.fromEntries([...models].map(([key,value]) => [key,{
+                bounds:unionBounds(value.draws.map(boundsFor)),draws:value.draws.length,
+                matrix:[...value.matrix],normalMatrix:[...value.normal]
+            }]))
+        };
+    }
+    function setTransforms(update={}) {
+        // Validate the complete batch first, so an invalid slot cannot leave
+        // the renderer displaying half of an edit.
+        const pending = [];
+        for (const [key,matrix] of Object.entries(update.matrices || {})) {
+            if (!models.has(key)) throw Error('Unknown model slot '+key);
+            if (!Array.isArray(matrix) || matrix.length!==16 || !matrix.every(Number.isFinite) ||
+                matrix[3]!==0 || matrix[7]!==0 || matrix[11]!==0 || matrix[15]!==1)
+                throw Error('Expected a finite, affine 4×4 model transform');
+            pending.push([models.get(key),[...matrix],normalMatrix(matrix)]);
+        }
+        if (Object.prototype.hasOwnProperty.call(update,'selected') && update.selected!==null &&
+            !models.has(String(update.selected))) throw Error('Unknown selected model slot');
+        for (const [model,matrix,normal] of pending) { model.matrix=matrix; model.normal=normal; }
+        if (Object.prototype.hasOwnProperty.call(update,'selected'))
+            selected = update.selected===null ? null : String(update.selected);
+        if (update.fit) fit();
+        errorBox.textContent = '';
+        render();
+        return inspect();
+    }
+    window.libraryPreview = {setTransforms,inspect,fit:()=>{fit();render();return inspect();}};
+
+    canvas.addEventListener('pointerdown',event => {
+        canvas.focus();
+        drag=[event.clientX,event.clientY];
+        canvas.setPointerCapture(event.pointerId);
+    });
+    canvas.addEventListener('pointermove',event => {
+        if (!drag) return;
+        theta -= (event.clientX-drag[0])*.008;
+        phi = Math.max(-1.55,Math.min(1.55,phi+(event.clientY-drag[1])*.008));
+        drag=[event.clientX,event.clientY];
+        render();
+    });
+    canvas.addEventListener('pointerup',()=>{drag=null;});
+    canvas.addEventListener('pointercancel',()=>{drag=null;});
+    canvas.addEventListener('wheel',event => {
+        event.preventDefault();
+        distance = Math.max(radius*.1,Math.min(radius*100,distance*Math.exp(event.deltaY*.001)));
+        render();
+    },{passive:false});
+    canvas.addEventListener('dblclick',()=>{fit(true);render();});
+    canvas.addEventListener('keydown',event => {
+        if (event.key==='1') {theta=0;phi=1.55;}
+        else if (event.key==='2') {theta=0;phi=0;}
+        else if (event.key==='3') {theta=.8;phi=.75;}
+        else if (event.key.toLowerCase()==='f') {fit();}
+        else return;
+        event.preventDefault();
+        render();
+    });
+    window.addEventListener('resize',render);
+    // Translation can wrap the help strip without resizing the host window.
+    // Keep the drawing buffer aligned with its own, separate canvas rectangle.
+    if (window.ResizeObserver) new ResizeObserver(render).observe(canvas);
+    canvas.addEventListener('webglcontextlost',event => {
+        event.preventDefault();
+        window.libraryPreviewReady=false;
+        window.libraryPreviewError='3D graphics context was lost. Reopen the preview.';
+        errorBox.textContent=window.libraryPreviewError;
+    });
+    status.textContent = triangles.toLocaleString()+' triangles · KiCad geometry · local preview';
+    render();
+    window.libraryPreviewReady=true;
+} catch (error) {
+    errorBox.textContent=error.message;
+    window.libraryPreviewError=error.message;
+}
+</script>
+</body>
+</html>

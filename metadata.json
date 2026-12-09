@@ -1,0 +1,31 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v2",
+  "name": "Library Importer",
+  "description": "Import downloaded KiCad symbols, footprints and 3D models into user libraries. Offline preview and import plan.",
+  "description_full": "Local ZIP, folder and file importer for KiCad 10 on Windows. Inspect symbols, footprints and STEP/VRML files, choose an existing custom library or a managed category library, review name conflicts, and apply a backed-up import. An embedded Live 3D tab shows native KiCad geometry on a nominal 1.6 mm PCB coupon with real pad/mounting holes beside model offset, rotation and scale controls; transforms update automatically while the footprint stays fixed. Symbol footprint references and model paths are relinked. Source copy is the default; optional source archiving is performed only after successful installation. Network search is not included in this local testing release. Library changes may require reopening KiCad's library chooser or editor. Vendor content keeps its original license and is not included in this plugin package.",
+  "identifier": "com.github.mey-26.library-importer",
+  "type": "plugin",
+  "author": {
+    "name": "Mehmet Emin Yaman",
+    "contact": {
+      "web": "https://github.com/MEY-26"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://github.com/MEY-26/kicad-library-importer",
+    "issues": "https://github.com/MEY-26/kicad-library-importer/issues"
+  },
+  "versions": [
+    {
+      "version": "0.1.5",
+      "status": "testing",
+      "kicad_version": "10.0",
+      "kicad_version_max": "10.0",
+      "runtime": "swig",
+      "platforms": [
+        "windows"
+      ]
+    }
+  ]
+}

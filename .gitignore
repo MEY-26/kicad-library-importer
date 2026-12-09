@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+dist/
+.local-tests/
+.venv/
+*.zip
+*.stp
+*.step
+*.kicad_pcb
+*.kicad_sch
+*.glb
+*.bak
